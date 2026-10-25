@@ -21,7 +21,10 @@ use ash::vk;
 use super::{CleanupItem, Device, VulkanError};
 
 /// Maximum number of textures a custom program can sample.
-pub const MAX_CUSTOM_TEXTURES: usize = 2;
+///
+/// Four covers what the effects niri runs need: the multi-pass upscalers sample the client
+/// buffer plus up to two intermediate feature textures in one pass.
+pub const MAX_CUSTOM_TEXTURES: usize = 4;
 
 /// Maximum size in bytes of a custom program's uniform block.
 ///
