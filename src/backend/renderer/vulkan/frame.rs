@@ -294,6 +294,50 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         self.tex_program_override.take()
     }
 
+    /// Orders subsequent sampling draws of `texture` after everything recorded before them.
+    ///
+    /// The automatic transitions skip a texture whose tracked layout is already
+    /// `SHADER_READ_ONLY_OPTIMAL`, which would leave a read unsynchronized when the write happened
+    /// in an earlier submission on this queue (an offscreen result reused on the next frame). This
+    /// emits the barrier regardless, so the read waits for it without waiting on the CPU.
+    pub fn synchronize_texture_for_sampling(&mut self, texture: &VulkanTexture) {
+        let raw = self.renderer.device().raw.clone();
+        let mut layout_guard = texture.0.layout.lock().unwrap();
+        if *layout_guard == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+            // Same layout, so the barrier is a pure execution dependency: no contents are
+            // discarded.
+            unsafe {
+                image_barrier(
+                    &raw,
+                    self.cb,
+                    texture.0.image,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                );
+            }
+            return;
+        }
+
+        unsafe {
+            image_barrier(
+                &raw,
+                self.cb,
+                texture.0.image,
+                *layout_guard,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+        }
+        *layout_guard = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+    }
+
     /// Draws rectangles with a custom fragment shader program.
     ///
     /// `damage` is relative to `dst`. `v_coords` interpolates from 0 to 1 across `dst`.
@@ -1281,8 +1325,17 @@ impl VulkanFrame<'_, '_> {
                     .find(|(n, _)| n == name)
                     .map(|(_, t)| *t)
                     .ok_or(VulkanError::ShaderCompile(format!("missing texture {name}")))?;
-                if texture.0.dmabuf_imported {
-                    return Err(VulkanError::ForeignTextureInPass);
+                // Imported textures may be sampled: the frame's foreign-queue acquire moves them
+                // to `SHADER_READ_ONLY_OPTIMAL` before this command buffer and returns them to
+                // `GENERAL` afterwards, so they only need to join that list. Destinations still
+                // have to be renderer-owned.
+                if texture.0.dmabuf_imported
+                    && !self
+                        .foreign_textures
+                        .iter()
+                        .any(|t| t.0.image == texture.0.image)
+                {
+                    self.foreign_textures.push((*texture).clone());
                 }
                 resolved.push(texture);
             }
@@ -1321,8 +1374,12 @@ impl VulkanFrame<'_, '_> {
         let mut result = Ok(());
         'passes: for (pass, prep) in passes.iter().zip(&prepared) {
             unsafe {
-                // Make sampled textures shader-readable.
+                // Make sampled textures shader-readable. Imported ones are already there: the
+                // frame's acquire barrier ran before this command buffer.
                 for texture in &prep.sampled {
+                    if texture.0.dmabuf_imported {
+                        continue;
+                    }
                     let mut layout_guard = texture.0.layout.lock().unwrap();
                     if *layout_guard != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
                         image_barrier(
