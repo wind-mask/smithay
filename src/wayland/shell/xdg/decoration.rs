@@ -108,7 +108,9 @@ use super::{ToplevelSurface, XdgShellHandler};
 use crate::wayland::{
     Dispatch2, GlobalData, GlobalDispatch2,
     compositor::{self, Cacheable, MultiCache},
-    shell::xdg::{XdgShellSurfaceUserData, XdgToplevelSurfaceRoleAttributes},
+    shell::xdg::{
+        XdgShellSurfaceUserData, XdgToplevelSurfaceData, XdgToplevelSurfaceRoleAttributes,
+    },
 };
 
 /// Delegate type for handling xdg decoration events.
@@ -223,18 +225,6 @@ pub(super) fn xdg_toplevel_pre_commit_hook(
     // Destroy is about to be committed so let's clean up the decoration state
 
     role.initial_decoration_configure_sent = false;
-
-    if let Some(pending) = role.server_pending.as_mut() {
-        pending.decoration_mode = None;
-    }
-
-    for configure in role.pending_configures.iter_mut() {
-        configure.state.decoration_mode = None;
-    }
-
-    if let Some(configure) = role.last_acked.as_mut() {
-        configure.state.decoration_mode = None;
-    }
 }
 
 pub(super) fn send_decoration_configure(
@@ -380,9 +370,23 @@ where
                     data.decoration.lock().unwrap().take();
                 }
 
-                compositor::with_states(self.wl_surface(), |data| {
-                    DecorationDestroyStateMachine::set_destroy_waiting_for_commit(&data.cached_state);
+                // A decoration object created later for this toplevel must receive a configure
+                // event of its own, even if the decoration mode does not change.
+                compositor::with_states(self.wl_surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .initial_decoration_configure_sent = false;
                 });
+
+                // Notify the compositor here rather than from the post-commit hook: plain
+                // surface commits do not run the hook (only delayed transactions do), and the
+                // compositor needs to set the client-side mode before the commit so that its
+                // configure reaches the client.
+                state.decoration_destroyed(self.clone());
             }
 
             _ => unreachable!(),
