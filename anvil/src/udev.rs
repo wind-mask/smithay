@@ -194,12 +194,11 @@ impl Backend for UdevData {
     }
 
     fn reset_buffers(&mut self, output: &Output) {
-        if let Some(id) = output.user_data().get::<UdevOutputId>() {
-            if let Some(gpu) = self.backends.get_mut(&id.device_id) {
-                if let Some(surface) = gpu.surfaces.get_mut(&id.crtc) {
-                    surface.drm_output.reset_buffers();
-                }
-            }
+        if let Some(id) = output.user_data().get::<UdevOutputId>()
+            && let Some(gpu) = self.backends.get_mut(&id.device_id)
+            && let Some(surface) = gpu.surfaces.get_mut(&id.crtc)
+        {
+            surface.drm_output.reset_buffers();
         }
     }
 
@@ -252,7 +251,7 @@ pub fn run_udev() {
     info!("Using {} as primary gpu.", primary_gpu);
 
     let gpus = GpuManager::new(GbmGlesBackend::with_factory(|display| {
-        let context = EGLContext::new_with_priority(display, ContextPriority::High)?;
+        let context = EGLContext::new_with_priority(display, ContextPriority::RealTime)?;
         let mut capabilities = unsafe { GlesRenderer::supported_capabilities(&context)? };
         if std::env::var("ANVIL_GLES_DISABLE_INSTANCING").is_ok() {
             capabilities.retain(|capability| *capability != Capability::Instancing);
@@ -313,10 +312,10 @@ pub fn run_udev() {
                     }
                     data.backend_data.keyboards.push(device.clone());
                 }
-            } else if let InputEvent::DeviceRemoved { ref device } = event {
-                if device.has_capability(DeviceCapability::Keyboard) {
-                    data.backend_data.keyboards.retain(|item| item != device);
-                }
+            } else if let InputEvent::DeviceRemoved { ref device } = event
+                && device.has_capability(DeviceCapability::Keyboard)
+            {
+                data.backend_data.keyboards.retain(|item| item != device);
             }
 
             data.process_input_event(&dh, event)
@@ -486,14 +485,12 @@ pub fn run_udev() {
         .primary_gpu
         .node_with_type(NodeType::Primary)
         .and_then(|x| x.ok())
+        && let Some(backend) = state.backend_data.backends.get(&primary_node)
     {
-        if let Some(backend) = state.backend_data.backends.get(&primary_node) {
-            let import_device = backend.drm_output_manager.device().device_fd().clone();
-            if supports_syncobj_eventfd(&import_device) {
-                let syncobj_state =
-                    DrmSyncobjState::new::<AnvilState<UdevData>>(&display_handle, import_device);
-                state.backend_data.syncobj_state = Some(syncobj_state);
-            }
+        let import_device = backend.drm_output_manager.device().device_fd().clone();
+        if supports_syncobj_eventfd(&import_device) {
+            let syncobj_state = DrmSyncobjState::new::<AnvilState<UdevData>>(&display_handle, import_device);
+            state.backend_data.syncobj_state = Some(syncobj_state);
         }
     }
 
@@ -1309,31 +1306,30 @@ impl AnvilState<UdevData> {
             .drm_output
             .with_pending_frame(|frame| frame.map(|frame| frame.presentation_mode));
 
-        if let Some(vblank_remaining_time) = vblank_remaining_time {
-            if presentation_mode != Some(PresentationMode::Async)
-                && vblank_remaining_time > frame_duration / 2
-            {
-                static WARN_ONCE: Once = Once::new();
-                WARN_ONCE.call_once(|| {
-                    warn!("display running faster than expected, throttling vblanks and disabling HwClock")
-                });
-                let throttled_time = tp
-                    .map(|tp| tp.saturating_add(vblank_remaining_time))
-                    .unwrap_or(Duration::ZERO);
-                let throttled_metadata = DrmEventMetadata {
-                    sequence: seq,
-                    time: DrmEventTime::Monotonic(throttled_time),
-                };
-                let timer_token = self
-                    .handle
-                    .insert_source(Timer::from_duration(vblank_remaining_time), move |_, _, data| {
-                        data.frame_finish(dev_id, crtc, &mut Some(throttled_metadata));
-                        TimeoutAction::Drop
-                    })
-                    .expect("failed to register vblank throttle timer");
-                surface.vblank_throttle_timer = Some(timer_token);
-                return;
-            }
+        if let Some(vblank_remaining_time) = vblank_remaining_time
+            && presentation_mode != Some(PresentationMode::Async)
+            && vblank_remaining_time > frame_duration / 2
+        {
+            static WARN_ONCE: Once = Once::new();
+            WARN_ONCE.call_once(|| {
+                warn!("display running faster than expected, throttling vblanks and disabling HwClock")
+            });
+            let throttled_time = tp
+                .map(|tp| tp.saturating_add(vblank_remaining_time))
+                .unwrap_or(Duration::ZERO);
+            let throttled_metadata = DrmEventMetadata {
+                sequence: seq,
+                time: DrmEventTime::Monotonic(throttled_time),
+            };
+            let timer_token = self
+                .handle
+                .insert_source(Timer::from_duration(vblank_remaining_time), move |_, _, data| {
+                    data.frame_finish(dev_id, crtc, &mut Some(throttled_metadata));
+                    TimeoutAction::Drop
+                })
+                .expect("failed to register vblank throttle timer");
+            surface.vblank_throttle_timer = Some(timer_token);
+            return;
         }
         surface.last_presentation_time = Some(clock);
 

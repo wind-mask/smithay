@@ -4,6 +4,9 @@
 
 ### Breaking changes
 
+`XdgDecorationHandler::decoration_destroyed` is a new mandatory callback, 
+compositors must handle it in order to correctly detect that a toplevels withdrew its previous SSD support declaration.
+
 `wayland::virtual_keyboard` no longer sends key events to focused clients on its
 own. A virtual keyboard is now an regular input device:
 `VirtualKeyboardManagerState::new` requires the state to implement the new
@@ -154,7 +157,25 @@ is used for timestamps for synthesized events.
 +};
 ```
 
+Input handles now use a separate mutex for grabs, so the inner mutex isn't held during execution of the grab
+(this prevents, for instance, a deadlock if the grab tries to use a mutex internally that another thread holds
+while using input handle methods that don't affect the grab.) As a result there are a few API changes:
+- `KeyboardInnerHandle::current_focus` now returns a clone of the focus instead of a reference
+- `KeyboardInnerHandle::keysym_handle` is removed in favor of an `::xkb()` that clones the `Xkb` instance, and
+   a `KeysymHandle::new` method
+- `PointerInnerHandle::current_pressed` now returns `Vec<u32>` instead of `&[u32]`
+- `TabletToolInnerHandle::current_pressed` now returns `Vec<u32>` instead of `&[u32]`
+
 ### Additions
+
+- `TouchHandle::last_down` gives the serial of the last `wl_touch.down` sent to
+  a client, similar to `PointerHandle::last_enter`, so that compositors can
+  accept xdg-activation tokens created after a tap. anvil now does.
+
+- `XWayland::spawn_with_inherited_env` starts `Xwayland` with the compositor's
+  whole environment, instead of only `PATH` and
+  `XDG_RUNTIME_DIR`. This lets `Xwayland` find GPU drivers installed outside
+  the default paths, for example through `LD_LIBRARY_PATH`.
 
 - Add `WmWindowProperty::Other` to forward unrecognized X11 property changes to the compositor.
 
@@ -301,6 +322,8 @@ default implementations, which result in skipping the new functionality. As such
 
 `Output` now has `owns_xdg_output()` which allows you to match an XDG output protocol object with an `Output`.
 
+`Output::create_global_with_filter` creates a `wl_output` global visible only to the clients the filter accepts.
+
 Added `Renderer::invalidate_caches`, which unconditionally drops all renderer-internal caches,
 including entries `Renderer::cleanup_texture_cache` retains while their source buffers are still
 alive.
@@ -311,6 +334,12 @@ additionally drops the buffers cached for copying between a render and a target 
 `Renderer` owns.
 
 ### Bugfixes
+
+`LibinputInputBackend` now processes events libinput has queued without making its file descriptor
+readable: the `DeviceAdded` events for devices already present after `Libinput::udev_assign_seat` and
+`Libinput::resume`, and `DeviceRemoved` after `Libinput::suspend`. Previously these waited for the next
+unrelated input event, so a compositor learned about its input devices only at the first key press or
+pointer motion, and applied per-device setup such as keyboard LEDs or libinput configuration only then.
 
 `ForeignToplevelListState::remove_toplevel` no longer removes a different toplevel from the list when
 a handle in front of it was dropped without being removed (the lazy cleanup that the documentation
