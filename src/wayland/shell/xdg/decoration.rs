@@ -407,10 +407,6 @@ impl DecorationDestroyStateMachine {
         *cached_state.get::<DecorationDestroyStateMachine>().pending() = Self::Idle;
     }
 
-    fn set_destroy_waiting_for_commit(cached_state: &MultiCache) {
-        *cached_state.get::<DecorationDestroyStateMachine>().pending() = Self::DestroyWaitingForCommit;
-    }
-
     fn is_destroy_waiting_for_commit(cached_state: &MultiCache) -> bool {
         *cached_state.get::<DecorationDestroyStateMachine>().pending() == Self::DestroyWaitingForCommit
     }
