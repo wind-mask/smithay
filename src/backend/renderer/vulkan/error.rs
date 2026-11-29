@@ -66,6 +66,9 @@ pub enum VulkanError {
     /// The dmabuf could not be imported
     #[error("Failed to import the dmabuf: {0}")]
     DmabufImport(&'static str),
+    /// A GLES-only operation failed (the error was converted for a generic renderer path)
+    #[error("GLES operation failed: {0}")]
+    Gles(#[from] crate::backend::renderer::gles::GlesError),
 }
 
 impl From<VulkanError> for SwapBuffersError {
