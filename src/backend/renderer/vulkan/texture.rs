@@ -48,8 +48,7 @@ pub(super) struct InnerTexture {
     /// Timeline point of the last submitted use.
     pub(super) last_use: AtomicU64,
     /// Cached descriptor sets per (downscale, upscale) filter combination.
-    pub(super) descriptor_sets:
-        Mutex<HashMap<(TextureFilter, TextureFilter), (vk::DescriptorPool, vk::DescriptorSet)>>,
+    pub(super) descriptor_sets: Mutex<HashMap<(TextureFilter, TextureFilter), super::DescriptorSet>>,
 }
 
 impl InnerTexture {
@@ -65,8 +64,8 @@ impl Drop for InnerTexture {
         for memory in self.memories.drain(..) {
             items.push(CleanupItem::Memory(memory));
         }
-        for (_, (pool, set)) in self.descriptor_sets.get_mut().unwrap().drain() {
-            items.push(CleanupItem::DescriptorSet(pool, set));
+        for (_, set) in self.descriptor_sets.get_mut().unwrap().drain() {
+            items.push(CleanupItem::DescriptorSet(set));
         }
         self.device.defer_destroy(point, items);
     }

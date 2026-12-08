@@ -11,9 +11,12 @@
 //! interpolates from 0 to 1 across the destination rectangle, and the push-constant block
 //! provides `data.rect_size_misc.z` (alpha) and `.w` (tint).
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use ash::vk;
@@ -186,8 +189,6 @@ pub fn texture_bindings_glsl(names: &[&str]) -> String {
     out
 }
 
-static PROGRAM_ID: AtomicUsize = AtomicUsize::new(1);
-
 /// A custom fragment shader program of the [`VulkanRenderer`](super::VulkanRenderer).
 #[derive(Debug, Clone)]
 pub struct VulkanPixelProgram(pub(super) Arc<ProgramInner>);
@@ -201,7 +202,8 @@ impl PartialEq for VulkanPixelProgram {
 #[derive(Debug)]
 pub(super) struct ProgramInner {
     pub(super) device: Arc<Device>,
-    pub(super) id: usize,
+    pub(super) pipelines: Mutex<HashMap<(vk::Format, bool), vk::Pipeline>>,
+    pub(super) last_use: AtomicU64,
     pub(super) module: vk::ShaderModule,
     /// Uniforms with their std140 offsets.
     pub(super) uniforms: Vec<(CustomUniformDecl, u32)>,
@@ -211,10 +213,16 @@ pub(super) struct ProgramInner {
 
 impl Drop for ProgramInner {
     fn drop(&mut self) {
-        // The module is only needed for (future) pipeline creation; cached pipelines stay
-        // valid without it.
+        let mut items = vec![CleanupItem::ShaderModule(self.module)];
+        items.extend(
+            self.pipelines
+                .get_mut()
+                .unwrap()
+                .drain()
+                .map(|(_, p)| CleanupItem::Pipeline(p)),
+        );
         self.device
-            .defer_destroy(0, vec![CleanupItem::ShaderModule(self.module)]);
+            .defer_destroy(self.last_use.load(Ordering::Acquire), items);
     }
 }
 
@@ -265,7 +273,8 @@ pub(super) fn compile_program(
 
     Ok(VulkanPixelProgram(Arc::new(ProgramInner {
         device: device.clone(),
-        id: PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
+        pipelines: Mutex::default(),
+        last_use: AtomicU64::new(0),
         module,
         uniforms: uniforms.iter().cloned().zip(offsets).collect(),
         block_size,

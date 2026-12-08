@@ -1,9 +1,13 @@
 //! Frame handling of the Vulkan renderer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ash::vk;
 use glam::{Mat3, Vec2};
+use scopeguard::ScopeGuard;
 use tracing::warn;
 
 use super::{
@@ -38,6 +42,9 @@ pub struct VulkanFrame<'frame, 'buffer> {
     foreign_textures: Vec<VulkanTexture>,
     /// All textures used this frame, kept alive until submission.
     used_textures: Vec<VulkanTexture>,
+    /// Transitions recorded by this frame become visible to other frames only after submission.
+    shader_read_transitions: HashMap<vk::Image, VulkanTexture>,
+    used_programs: HashMap<vk::ShaderModule, super::VulkanPixelProgram>,
     /// Dmabuf-backed blit sources/destinations of this frame and whether they were written.
     blit_buffers: Vec<(std::sync::Arc<super::texture::RenderBuffer>, bool)>,
     bound_pipeline: vk::Pipeline,
@@ -49,22 +56,18 @@ pub struct VulkanFrame<'frame, 'buffer> {
     tex_program_override: Option<(super::VulkanPixelProgram, Vec<super::OwnedCustomUniform>)>,
     /// Ring buffer of color blend parameter slots for this frame.
     params_ring: Option<ParamsRing>,
-    retired_params_rings: Vec<ParamsRing>,
     /// The last builtin parameter block written and bound, to avoid redundant slots.
     params_last: Option<[f32; PARAMS_FLOATS]>,
     /// The pipeline layout set 1 was last bound with.
     params_bound_layout: Option<vk::PipelineLayout>,
-    /// Transient descriptor sets of this frame, freed once the submission completes.
-    transient_descriptor_sets: Vec<(vk::DescriptorPool, vk::DescriptorSet)>,
+    /// All transient sets and ring allocations referenced by the recorded commands.
+    cleanup: Vec<CleanupItem>,
     finished: AtomicBool,
 }
 
 /// Host-visible uniform buffer suballocated into per-draw parameter slots.
 struct ParamsRing {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
     ptr: *mut u8,
-    ds_pool: vk::DescriptorPool,
     ds: vk::DescriptorSet,
     /// Ring capacity in bytes.
     capacity: u32,
@@ -98,15 +101,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             }
         }
 
-        let cb = renderer.acquire_command_buffer()?;
+        let cb = renderer.begin_command_buffer()?;
         let raw = renderer.device().raw.clone();
 
         let buffer_size = output_size;
         unsafe {
-            let begin_info =
-                vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            raw.begin_command_buffer(cb, &begin_info)?;
-
             let viewport = vk::Viewport::default()
                 .x(0.0)
                 .y(0.0)
@@ -114,7 +113,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                 .height(output_size.h as f32)
                 .min_depth(0.0)
                 .max_depth(1.0);
-            raw.cmd_set_viewport(cb, 0, &[viewport]);
+            raw.cmd_set_viewport(*cb, 0, &[viewport]);
             let scissor = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent: vk::Extent2D {
@@ -122,9 +121,9 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                     height: output_size.h as u32,
                 },
             };
-            raw.cmd_set_scissor(cb, 0, &[scissor]);
+            raw.cmd_set_scissor(*cb, 0, &[scissor]);
 
-            begin_rendering(&raw, cb, target, buffer_size);
+            begin_rendering(&raw, *cb, target, buffer_size);
         }
 
         // Handle the width/height swap when the output is rotated by 90°/270°.
@@ -142,23 +141,24 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         Ok(VulkanFrame {
             renderer,
             target,
-            cb,
+            cb: ScopeGuard::into_inner(cb),
             projection,
             transform,
             size: output_size,
             buffer_size,
             foreign_textures: Vec::new(),
             used_textures: Vec::new(),
+            shader_read_transitions: HashMap::new(),
+            used_programs: HashMap::new(),
             blit_buffers: Vec::new(),
             bound_pipeline: vk::Pipeline::null(),
             target_initial_layout,
             color_params_override: None,
             tex_program_override: None,
             params_ring: None,
-            retired_params_rings: Vec::new(),
             params_last: None,
             params_bound_layout: None,
-            transient_descriptor_sets: Vec::new(),
+            cleanup: Vec::new(),
             finished: AtomicBool::new(false),
         })
     }
@@ -179,6 +179,19 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         self.color_params_override.take()
     }
 
+    fn custom_pipeline(
+        &mut self,
+        program: &super::VulkanPixelProgram,
+        format: vk::Format,
+        blend: bool,
+    ) -> Result<vk::Pipeline, VulkanError> {
+        let pipeline = self.renderer.get_custom_pipeline(program, format, blend)?;
+        self.used_programs
+            .entry(program.0.module)
+            .or_insert_with(|| program.clone());
+        Ok(pipeline)
+    }
+
     /// Draws a texture through a custom program (the tex program override path).
     #[allow(clippy::too_many_arguments)]
     fn draw_texture_custom(
@@ -192,7 +205,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         alpha: f32,
     ) -> Result<(), VulkanError> {
         let format = self.target.vk_format();
-        let pipeline = self.renderer.get_custom_pipeline(program, format, true)?;
+        let pipeline = self.custom_pipeline(program, format, true)?;
         let layout = self.renderer.pipeline_layouts[program.0.texture_names.len()];
 
         self.bind_pipeline(pipeline);
@@ -302,32 +315,14 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     /// emits the barrier regardless, so the read waits for it without waiting on the CPU.
     pub fn synchronize_texture_for_sampling(&mut self, texture: &VulkanTexture) {
         let raw = self.renderer.device().raw.clone();
-        let mut layout_guard = texture.0.layout.lock().unwrap();
-        if *layout_guard == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-            // Same layout, so the barrier is a pure execution dependency: no contents are
-            // discarded.
-            unsafe {
-                image_barrier(
-                    &raw,
-                    self.cb,
-                    texture.0.image,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
-                );
-            }
-            return;
-        }
-
+        self.used_textures.push(texture.clone());
+        let old_layout = self.texture_layout(texture);
         unsafe {
             image_barrier(
                 &raw,
                 self.cb,
                 texture.0.image,
-                *layout_guard,
+                old_layout,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
@@ -335,7 +330,21 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                 vk::AccessFlags2::SHADER_READ,
             );
         }
-        *layout_guard = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        self.track_shader_read(texture);
+    }
+
+    fn texture_layout(&self, texture: &VulkanTexture) -> vk::ImageLayout {
+        if self.shader_read_transitions.contains_key(&texture.0.image) {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            *texture.0.layout.lock().unwrap()
+        }
+    }
+
+    fn track_shader_read(&mut self, texture: &VulkanTexture) {
+        self.shader_read_transitions
+            .entry(texture.0.image)
+            .or_insert_with(|| texture.clone());
     }
 
     /// Draws rectangles with a custom fragment shader program.
@@ -381,14 +390,15 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         }
 
         let format = self.target.vk_format();
-        let pipeline = self.renderer.get_custom_pipeline(program, format, true)?;
+        let pipeline = self.custom_pipeline(program, format, true)?;
         let layout = self.renderer.pipeline_layouts[program.0.texture_names.len()];
 
         self.bind_pipeline(pipeline);
 
         if !resolved.is_empty() {
-            let (pool, set) = self.renderer.custom_texture_descriptor_set(&resolved, false)?;
-            self.transient_descriptor_sets.push((pool, set));
+            let allocation = self.renderer.custom_texture_descriptor_set(&resolved, false)?;
+            let set = allocation.raw;
+            self.cleanup.push(CleanupItem::DescriptorSet(allocation));
             unsafe {
                 self.renderer.device().raw.cmd_bind_descriptor_sets(
                     self.cb,
@@ -467,26 +477,22 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             offset + super::PARAMS_RANGE > ring.capacity
         });
         if needs_new {
-            if let Some(old) = self.params_ring.take() {
-                self.retired_params_rings.push(old);
-            }
             let (buffer, memory, ptr) = self
                 .renderer
                 .create_host_buffer(u64::from(RING_SIZE), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-            let (ds_pool, ds) = match self
+            let allocation = self
                 .renderer
-                .allocate_descriptor_set(self.renderer.params_ds_layout)
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    let raw_device = &self.renderer.device().raw;
-                    unsafe {
-                        raw_device.free_memory(memory, None);
-                        raw_device.destroy_buffer(buffer, None);
-                    }
-                    return Err(err);
-                }
-            };
+                .allocate_descriptor_set(super::Bindings::Params)
+                .inspect_err(|_| unsafe {
+                    self.renderer.device.raw.destroy_buffer(buffer, None);
+                    self.renderer.device.raw.free_memory(memory, None);
+                })?;
+            let ds = allocation.raw;
+            self.cleanup.extend([
+                CleanupItem::DescriptorSet(allocation),
+                CleanupItem::Buffer(buffer),
+                CleanupItem::Memory(memory),
+            ]);
             let buffer_info = [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
@@ -499,10 +505,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             unsafe { self.renderer.device().raw.update_descriptor_sets(&[write], &[]) };
 
             self.params_ring = Some(ParamsRing {
-                buffer,
-                memory,
                 ptr: ptr as *mut u8,
-                ds_pool,
                 ds,
                 capacity: RING_SIZE,
                 used: 0,
@@ -742,6 +745,27 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             return Ok(SyncPoint::signaled());
         }
 
+        let result = self.submit_frame();
+        let point = match &result {
+            Ok(fence) => fence.point,
+            Err(_) => {
+                // No commands from this frame reached the queue.
+                unsafe {
+                    self.renderer
+                        .device
+                        .raw
+                        .free_command_buffers(self.renderer.command_pool, &[self.cb])
+                };
+                0
+            }
+        };
+        self.renderer
+            .device
+            .defer_destroy(point, std::mem::take(&mut self.cleanup));
+        result.map(SyncPoint::from)
+    }
+
+    fn submit_frame(&mut self) -> Result<super::VulkanFence, VulkanError> {
         let raw = self.renderer.device().raw.clone();
         let queue_family = self.renderer.device().queue_family;
 
@@ -786,7 +810,6 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                             .dst_access_mask(vk::AccessFlags2::SHADER_READ)
                             .subresource_range(color_subresource_range()),
                     );
-                    *texture.0.layout.lock().unwrap() = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 }
             }
             let dependency = vk::DependencyInfo::default().image_memory_barriers(&release_barriers);
@@ -796,12 +819,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         }
 
         // Record the acquire barriers into a separate command buffer executed first.
-        let pre_cb = self.renderer.acquire_command_buffer()?;
+        let pre_cb = self.renderer.begin_command_buffer()?;
         unsafe {
-            let begin_info =
-                vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            raw.begin_command_buffer(pre_cb, &begin_info)?;
-
             let mut acquire_barriers: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
             for texture in &self.foreign_textures {
                 acquire_barriers.push(foreign_barrier(
@@ -816,7 +835,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             }
             match &self.target.0 {
                 TargetInner::Dmabuf { buffer, .. } => {
-                    let old_layout = if buffer.transitioned.swap(true, Ordering::AcqRel) {
+                    let old_layout = if buffer.transitioned.load(Ordering::Acquire) {
                         vk::ImageLayout::GENERAL
                     } else {
                         // First use of this buffer: `PREINITIALIZED` keeps the (externally
@@ -852,8 +871,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                 }
             }
             let dependency = vk::DependencyInfo::default().image_memory_barriers(&acquire_barriers);
-            raw.cmd_pipeline_barrier2(pre_cb, &dependency);
-            raw.end_command_buffer(pre_cb)?;
+            raw.cmd_pipeline_barrier2(*pre_cb, &dependency);
+            raw.end_command_buffer(*pre_cb)?;
         }
 
         // Wait for outstanding implicit-sync accesses: client writes to sampled dmabuf
@@ -877,7 +896,20 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
         let (point, fence) = self
             .renderer
-            .submit(&[pre_cb, self.cb], binary_waits, Vec::new(), true)?;
+            .submit(&[*pre_cb, self.cb], binary_waits, Vec::new(), true)?;
+        ScopeGuard::into_inner(pre_cb);
+        for texture in self.shader_read_transitions.values() {
+            *texture.0.layout.lock().unwrap() = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+        for program in self.used_programs.values() {
+            program.0.last_use.fetch_max(point, Ordering::AcqRel);
+        }
+        match &self.target.0 {
+            TargetInner::Texture { texture, .. } => {
+                *texture.0.layout.lock().unwrap() = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            }
+            TargetInner::Dmabuf { buffer, .. } => buffer.transitioned.store(true, Ordering::Release),
+        }
 
         // Attach our render fence to the dmabufs for implicit-sync consumers: a write fence
         // on the target (scanout, screencast) and read fences on the sampled client buffers
@@ -907,30 +939,15 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             }
         }
 
-        for texture in &self.used_textures {
+        for texture in self.used_textures.iter().chain(&self.foreign_textures) {
             texture.0.mark_used(point);
         }
         self.target.mark_used(point);
 
-        // Free the transient descriptor sets once the submission completes.
-        for (pool, ds) in self.transient_descriptor_sets.drain(..) {
-            self.renderer
-                .device()
-                .defer_destroy(point, vec![CleanupItem::DescriptorSet(pool, ds)]);
+        for (buffer, _) in &self.blit_buffers {
+            buffer.mark_used(point);
         }
-        // Retire the parameter rings once the submission completes.
-        for ring in self.retired_params_rings.drain(..).chain(self.params_ring.take()) {
-            self.renderer.device().defer_destroy(
-                point,
-                vec![
-                    CleanupItem::Buffer(ring.buffer),
-                    CleanupItem::Memory(ring.memory),
-                    CleanupItem::DescriptorSet(ring.ds_pool, ring.ds),
-                ],
-            );
-        }
-
-        Ok(SyncPoint::from(fence))
+        Ok(fence)
     }
 }
 
@@ -1053,7 +1070,10 @@ impl VulkanFrame<'_, '_> {
         // The bound target was already acquired for this frame; only a layout transition is
         // needed if it uses an optimal attachment layout.
         let bound_layout = self.target.render_layout();
-        let other_state = target_transfer_state(other);
+        let mut other_state = target_transfer_state(other);
+        if self.shader_read_transitions.contains_key(&other.image()) {
+            other_state.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
 
         unsafe {
             raw.cmd_end_rendering(self.cb);
@@ -1212,7 +1232,7 @@ impl VulkanFrame<'_, '_> {
                         vk::PipelineStageFlags2::FRAGMENT_SHADER,
                         vk::AccessFlags2::SHADER_READ,
                     );
-                    *texture.0.layout.lock().unwrap() = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    self.track_shader_read(texture);
                 }
                 _ => {
                     transfer_restore(&raw, self.cb, queue_family, other.image(), &other_state, to_other);
@@ -1238,8 +1258,9 @@ impl VulkanFrame<'_, '_> {
         }
 
         // Track dmabuf-backed blit partners for implicit sync handling at submission.
-        if let TargetInner::Dmabuf { buffer, .. } = &other.0 {
-            self.blit_buffers.push((buffer.clone(), to_other));
+        match &other.0 {
+            TargetInner::Dmabuf { buffer, .. } => self.blit_buffers.push((buffer.clone(), to_other)),
+            TargetInner::Texture { texture, .. } => self.used_textures.push(texture.clone()),
         }
 
         // The blit completes with this frame's submission.
@@ -1268,7 +1289,6 @@ impl VulkanFrame<'_, '_> {
             _lifetime: std::marker::PhantomData,
         });
         let _sync = self.blit_internal(&target, src, dst_rect, filter, true)?;
-        self.used_textures.push(dst.clone());
         Ok(())
     }
 }
@@ -1330,25 +1350,21 @@ impl VulkanFrame<'_, '_> {
                 // `GENERAL` afterwards, so they only need to join that list. Destinations still
                 // have to be renderer-owned.
                 if texture.0.dmabuf_imported
-                    && !self
-                        .foreign_textures
-                        .iter()
-                        .any(|t| t.0.image == texture.0.image)
+                    && !self.foreign_textures.iter().any(|t| t.0.image == texture.0.image)
                 {
                     self.foreign_textures.push((*texture).clone());
                 }
                 resolved.push(texture);
             }
 
-            let pipeline = self
-                .renderer
-                .get_custom_pipeline(pass.program, pass.dst.0.vk_format, false)?;
+            let pipeline = self.custom_pipeline(pass.program, pass.dst.0.vk_format, false)?;
             let layout = self.renderer.pipeline_layouts[pass.program.0.texture_names.len()];
             let set = if resolved.is_empty() {
                 None
             } else {
-                let (pool, set) = self.renderer.custom_texture_descriptor_set(&resolved, true)?;
-                self.transient_descriptor_sets.push((pool, set));
+                let allocation = self.renderer.custom_texture_descriptor_set(&resolved, true)?;
+                let set = allocation.raw;
+                self.cleanup.push(CleanupItem::DescriptorSet(allocation));
                 Some(set)
             };
 
@@ -1372,7 +1388,11 @@ impl VulkanFrame<'_, '_> {
         }
 
         let mut result = Ok(());
-        'passes: for (pass, prep) in passes.iter().zip(&prepared) {
+        for (pass, prep) in passes.iter().zip(&prepared) {
+            if let Err(err) = self.bind_params_raw(&prep.block, prep.layout) {
+                result = Err(err);
+                break;
+            }
             unsafe {
                 // Make sampled textures shader-readable. Imported ones are already there: the
                 // frame's acquire barrier ran before this command buffer.
@@ -1380,20 +1400,20 @@ impl VulkanFrame<'_, '_> {
                     if texture.0.dmabuf_imported {
                         continue;
                     }
-                    let mut layout_guard = texture.0.layout.lock().unwrap();
-                    if *layout_guard != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                    let layout = self.texture_layout(texture);
+                    if layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
                         image_barrier(
                             &raw,
                             self.cb,
                             texture.0.image,
-                            *layout_guard,
+                            layout,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             vk::PipelineStageFlags2::ALL_COMMANDS,
                             vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                             vk::PipelineStageFlags2::FRAGMENT_SHADER,
                             vk::AccessFlags2::SHADER_READ,
                         );
-                        *layout_guard = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                        self.track_shader_read(texture);
                     }
                 }
 
@@ -1457,13 +1477,6 @@ impl VulkanFrame<'_, '_> {
                     );
                 }
             }
-            if let Err(err) = self.bind_params_raw(&prep.block, prep.layout) {
-                result = Err(err);
-                unsafe {
-                    raw.cmd_end_rendering(self.cb);
-                }
-                break 'passes;
-            }
 
             unsafe {
                 let size = pass.dst.0.size;
@@ -1505,7 +1518,7 @@ impl VulkanFrame<'_, '_> {
                     vk::PipelineStageFlags2::FRAGMENT_SHADER,
                     vk::AccessFlags2::SHADER_READ,
                 );
-                *pass.dst.0.layout.lock().unwrap() = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                self.track_shader_read(pass.dst);
             }
         }
 
@@ -1660,6 +1673,103 @@ where
     fn renderer(&'a mut self) -> Self::Guard {
         VulkanFrameGuard {
             renderer: &mut self.renderer,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{
+        allocator::Fourcc,
+        renderer::{Bind, Offscreen, Renderer},
+        vulkan::{Instance, PhysicalDevice, version::Version},
+    };
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.3 device with renderer extensions"]
+    fn failed_submission_retires_frame_resources_on_finish_and_drop() {
+        unsafe extern "system" fn fail_submit(
+            _: vk::Queue,
+            _: u32,
+            _: *const vk::SubmitInfo2<'_>,
+            _: vk::Fence,
+        ) -> vk::Result {
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+        }
+        let instance = Instance::new(Version::VERSION_1_3, None).unwrap();
+        let mut renderer = PhysicalDevice::enumerate(&instance)
+            .unwrap()
+            .find_map(|phd| VulkanRenderer::new(&phd).ok())
+            .unwrap();
+        // Keep allocation and command recording real, but never send commands to the GPU.
+        let raw = &mut std::sync::Arc::get_mut(&mut renderer.device).unwrap().raw;
+        let mut dispatch = raw.fp_v1_3().clone();
+        dispatch.queue_submit2 = fail_submit;
+        *raw = ash::Device::from_parts_1_3(
+            raw.handle(),
+            raw.fp_v1_0().clone(),
+            raw.fp_v1_1().clone(),
+            raw.fp_v1_2().clone(),
+            dispatch,
+        );
+        let mut dst: VulkanTexture = renderer.create_buffer(Fourcc::Argb8888, (4, 4).into()).unwrap();
+        let src: VulkanTexture = renderer.create_buffer(Fourcc::Argb8888, (4, 4).into()).unwrap();
+        let intermediate: VulkanTexture = renderer.create_buffer(Fourcc::Argb8888, (4, 4).into()).unwrap();
+        let program = renderer
+            .compile_custom_pixel_shader(
+                "#version 450
+layout(set=0,binding=0) uniform sampler2D tex;
+layout(location=0) out vec4 color;
+void main() { color = texture(tex, vec2(0.5)); }",
+                &[],
+                &["tex"],
+            )
+            .unwrap();
+        let mut target = renderer.bind(&mut dst).unwrap();
+        for explicit_finish in [true, false] {
+            let mut frame = renderer
+                .render(&mut target, (4, 4).into(), Transform::Normal)
+                .unwrap();
+            let layout = frame.renderer.pipeline_layout;
+            // The 129th full block needs another 64 KiB ring.
+            for _ in 0..129 {
+                frame
+                    .bind_params_raw(&[0; super::super::PARAMS_RANGE as usize], layout)
+                    .unwrap();
+            }
+            frame
+                .render_custom_passes(&[CustomPass {
+                    dst: &intermediate,
+                    program: &program,
+                    uniforms: &[],
+                    textures: &[("tex", &src)],
+                }])
+                .unwrap();
+            let rings = frame
+                .cleanup
+                .iter()
+                .filter(|item| matches!(item, CleanupItem::Buffer(_)))
+                .count();
+            assert!(rings >= 2);
+            // Every ring has a set, buffer and memory, plus one transient texture set for the pass.
+            let allocations = rings * 3 + 1;
+            if explicit_finish {
+                assert!(matches!(
+                    frame.finish(),
+                    Err(VulkanError::Vk(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+                ));
+            } else {
+                drop(frame);
+            }
+            assert!(renderer.in_flight.is_empty());
+            assert_eq!(*intermediate.0.layout.lock().unwrap(), vk::ImageLayout::UNDEFINED);
+            let cleanup = renderer.device.cleanup.lock().unwrap();
+            assert_eq!(cleanup.len(), allocations);
+            assert!(cleanup.iter().all(|(point, _)| *point == 0));
+            drop(cleanup);
+            renderer.cleanup();
+            assert!(renderer.device.cleanup.lock().unwrap().is_empty());
         }
     }
 }
